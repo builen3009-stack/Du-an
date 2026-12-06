@@ -1,0 +1,52 @@
+name: build-ipa
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release chứa file .tipa dựng sẵn"
+        default: "prebuilt"
+      asset_name:
+        description: "Tên file .tipa trong release"
+        default: "juice-0_1_1.tipa"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Giải nén dự án
+        run: |
+          unzip -q juice-roothide.zip
+          ls juice-roothide
+
+      - name: Cài công cụ
+        run: brew install ldid
+
+      - name: Tải runtime dựng sẵn từ release
+        working-directory: juice-roothide
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p prebuilt
+          gh release download "${{ inputs.release_tag }}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "${{ inputs.asset_name }}" --dir prebuilt \
+            || { echo "::error::Không thấy release hoặc file .tipa"; exit 1; }
+          ls -lh prebuilt
+
+      - name: Build và đóng gói
+        working-directory: juice-roothide
+        run: bash scripts/ci-build.sh "prebuilt/${{ inputs.asset_name }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JuiceRootHide
+          path: juice-roothide/dist/*
+          compression-level: 0
+          if-no-files-found: error
