@@ -22,7 +22,7 @@ jobs:
 
       - name: Giải nén dự án
         run: |
-          unzip -q juice-roothide.zip
+          unzip -q "juice-roothide 3.zip"
           ls juice-roothide
 
       - name: Cài công cụ
