@@ -1,0 +1,169 @@
+name: build-fix2
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release chua file .tipa dung san"
+        default: "prebuilt"
+      asset_name:
+        description: "Ten file .tipa trong release"
+        default: "juice-0_1_1.tipa"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Giai nen du an
+        run: |
+          unzip -q "juice-roothide 3.zip"
+          ls juice-roothide
+
+      - name: Cai cong cu
+        run: brew install ldid
+
+      - name: Tai runtime dung san tu release
+        working-directory: juice-roothide
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p prebuilt
+          gh release download "${{ inputs.release_tag }}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "${{ inputs.asset_name }}" --dir prebuilt \
+            || { echo "::error::Khong thay release hoac file .tipa"; exit 1; }
+          ls -lh prebuilt
+
+      - name: Ap ban va iPadOS 17 (mmap shim + o C:)
+        working-directory: juice-roothide
+        run: |
+          cat > app/mmapfix.c <<'EOF_C'
+          /* Juice iPadOS 17 shim: injected with DYLD_INSERT_LIBRARIES into the Wine processes.
+           * iPadOS 17 ignores mmap() address hints and kills a process that uses MAP_FIXED
+           * over unmapped gaps. Wine expects hints to be honored, so emulate that here. */
+          #include <errno.h>
+          #include <stdint.h>
+          #include <unistd.h>
+          #include <sys/mman.h>
+          #include <mach/mach.h>
+          #include <mach/vm_map.h>
+          #include <mach/vm_region.h>
+
+          #define JUICE_INTERPOSE(replacement, replacee) \
+              __attribute__((used)) static struct { const void *new_fn; const void *old_fn; } \
+              interpose_##replacee __attribute__((section("__DATA,__interpose"))) = \
+              { (const void *)(uintptr_t)&replacement, (const void *)(uintptr_t)&replacee };
+
+          /* Make [start, start+len) fully mapped so a following MAP_FIXED has no gaps to replace. */
+          static int fill_holes(uintptr_t start, size_t len)
+          {
+              uintptr_t cur = start, end = start + len;
+              while (cur < end)
+              {
+                  vm_address_t a = (vm_address_t)cur;
+                  vm_size_t sz = 0;
+                  vm_region_basic_info_data_64_t info;
+                  mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+                  mach_port_t obj = MACH_PORT_NULL;
+                  kern_return_t kr = vm_region_64(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64,
+                                                  (vm_region_info_t)&info, &cnt, &obj);
+                  if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+                  if (kr == KERN_SUCCESS && (uintptr_t)a <= cur) { cur = (uintptr_t)a + sz; continue; }
+                  uintptr_t next = (kr == KERN_SUCCESS) ? (uintptr_t)a : end;
+                  uintptr_t hole_end = next < end ? next : end;
+                  vm_address_t h = (vm_address_t)cur;
+                  if (vm_allocate(mach_task_self(), &h, hole_end - cur, VM_FLAGS_FIXED) != KERN_SUCCESS)
+                      return -1;
+                  cur = hole_end;
+              }
+              return 0;
+          }
+
+          static void *juice_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
+          {
+              uintptr_t a = (uintptr_t)addr;
+              uintptr_t pgmask = (uintptr_t)getpagesize() - 1;
+
+              if (addr && len && !(a & pgmask))
+              {
+                  size_t rlen = (len + pgmask) & ~(size_t)pgmask;
+                  if (flags & MAP_FIXED)
+                  {
+                      if (fill_holes(a, rlen)) { errno = ENOMEM; return MAP_FAILED; }
+                  }
+                  else if (flags & MAP_ANON)
+                  {
+                      vm_address_t va = (vm_address_t)a;
+                      if (vm_allocate(mach_task_self(), &va, rlen, VM_FLAGS_FIXED) == KERN_SUCCESS)
+                      {
+                          void *r = mmap(addr, len, prot, flags | MAP_FIXED, fd, off);
+                          if (r == MAP_FAILED) vm_deallocate(mach_task_self(), va, rlen);
+                          return r;
+                      }
+                  }
+              }
+              return mmap(addr, len, prot, flags, fd, off);
+          }
+
+          JUICE_INTERPOSE(juice_mmap, mmap)
+          EOF_C
+          cat > /tmp/patch.py <<'EOF_PY'
+          import sys
+          p = "app/main.m"
+          s = open(p, encoding="utf-8").read()
+
+          # 1) inject the mmap shim into the Wine child processes
+          marker = '  [@"JUICE_IOS_SOCKET="'
+          add = '  [@"DYLD_INSERT_LIBRARIES=" stringByAppendingString:[[NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Libs"] stringByAppendingPathComponent:@"libmmapfix.dylib"]],\n'
+          if s.count(marker) != 1:
+              sys.exit("main.m: env marker not found exactly once")
+          s = s.replace(marker, add + marker)
+
+          # 2) create dosdevices/c: -> ../drive_c (Wine only does it when dosdevices does not exist yet)
+          anchor = ' [f createSymbolicLinkAtPath:z withDestinationPath:@"/" error:nil];\n'
+          cfix = (' NSString *cdrive=[dos stringByAppendingPathComponent:@"c:"];\n'
+                  ' if(![f destinationOfSymbolicLinkAtPath:cdrive error:nil])\n'
+                  ' {\n'
+                  '  [f removeItemAtPath:cdrive error:nil];\n'
+                  '  [f createSymbolicLinkAtPath:cdrive withDestinationPath:@"../drive_c" error:nil];\n'
+                  ' }\n')
+          if s.count(anchor) != 1:
+              sys.exit("main.m: z: symlink anchor not found exactly once")
+          s = s.replace(anchor, anchor + cfix)
+          open(p, "w", encoding="utf-8").write(s)
+
+          p = "scripts/ci-build.sh"
+          s = open(p, encoding="utf-8").read()
+          anchor = 'ldid -S "$APP/Libs/libfreetype.6.dylib"\n'
+          snippet = """echo "==> Build libmmapfix.dylib"
+          "$(xcrun --sdk iphoneos --find clang)" -target "arm64-apple-ios$MIN_IOS" -arch arm64 \\
+            -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -dynamiclib -O2 \\
+            -install_name @rpath/libmmapfix.dylib "$ROOT/app/mmapfix.c" \\
+            -o "$APP/Libs/libmmapfix.dylib"
+          ldid -S "$APP/Libs/libmmapfix.dylib"
+          test -f "$APP/Libs/libmmapfix.dylib"
+          """
+          if s.count(anchor) != 1:
+              sys.exit("ci-build.sh: anchor not found exactly once")
+          open(p, "w", encoding="utf-8").write(s.replace(anchor, anchor + snippet))
+          print("PATCH_OK")
+          EOF_PY
+          python3 /tmp/patch.py
+          bash -n scripts/ci-build.sh
+
+      - name: Build va dong goi
+        working-directory: juice-roothide
+        run: bash scripts/ci-build.sh "prebuilt/${{ inputs.asset_name }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JuiceRootHideFix2
+          path: juice-roothide/dist/*
+          compression-level: 0
+          if-no-files-found: error
