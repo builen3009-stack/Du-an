@@ -1,0 +1,186 @@
+name: build-probe2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Cai ldid
+        run: brew install ldid
+
+      - name: Viet ma nguon
+        run: |
+          mkdir -p probe/AddrProbe2.app
+          cat > probe/main.m <<'EOF_MAIN'
+          #import <UIKit/UIKit.h>
+          #include <errno.h>
+          #include <sys/mman.h>
+          #include <sys/utsname.h>
+          #include <mach/mach.h>
+          extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+
+          static UITextView *gTV;
+          static NSMutableString *gOut;
+
+          static void LOGS(NSString *s)
+          {
+              NSString *copy;
+              @synchronized (gOut) {
+                  [gOut appendString:s];
+                  [gOut appendString:@"\n"];
+                  copy = [gOut copy];
+              }
+              [copy writeToFile:@"/var/mobile/Documents/addrprobe2.txt" atomically:YES
+                       encoding:NSUTF8StringEncoding error:nil];
+              dispatch_async(dispatch_get_main_queue(), ^{ gTV.text = copy; });
+          }
+          #define LOG(...) LOGS([NSString stringWithFormat:__VA_ARGS__])
+
+          static void run_probe(void)
+          {
+              struct utsname u; uname(&u);
+              size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+              unsigned int cs = 0;
+              csops(getpid(), 0, &cs, sizeof(cs));
+              LOG(@"machine=%s os=%@ page_size=%zu csflags=0x%08x", u.machine,
+                  UIDevice.currentDevice.systemVersion, ps, cs);
+
+              LOG(@"\n[1] Wine host address-space probe (hints only):");
+              unsigned long long addr = 1ULL << 63;
+              while (addr >> 32) {
+                  void *r = mmap((void *)addr, ps, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                  if (r != MAP_FAILED) {
+                      LOG(@"  hint 0x%llx -> 0x%llx", addr, (unsigned long long)r);
+                      munmap(r, ps);
+                      if ((unsigned long long)r >= addr) break;
+                  } else {
+                      LOG(@"  hint 0x%llx -> FAILED errno=%d", addr, errno);
+                      if (errno == EEXIST) break;
+                  }
+                  addr >>= 1;
+              }
+              unsigned long long limit = (addr << 1) - 0x10000ULL;
+              LOG(@"  => host_addr_space_limit = 0x%llx (%@)", limit,
+                  limit >= 0x17ffe1000ULL ? @"OK, above 0x17ffe0000" : @"TOO LOW: Wine fails with c0000018");
+
+              void *want = (void *)0x17ffe0000ULL;
+              LOG(@"\n[2] Map the shared-user-data page at 0x17ffe0000:");
+              void *r = mmap(want, ps, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
+              LOG(@"  mmap hint only    -> %p errno=%d %@", r, r == MAP_FAILED ? errno : 0,
+                  r == want ? @"(honored)" : @"(NOT honored: Wine fails with c0000018)");
+              if (r != MAP_FAILED) munmap(r, ps);
+              vm_address_t va = (vm_address_t)want;
+              kern_return_t kr = vm_allocate(mach_task_self(), &va, ps, VM_FLAGS_FIXED);
+              LOG(@"  vm_allocate FIXED -> kr=%d (%s) addr=0x%lx", kr, mach_error_string(kr), (unsigned long)va);
+              if (kr == KERN_SUCCESS) vm_deallocate(mach_task_self(), va, ps);
+
+              LOG(@"\n[3] MAP_FIXED over our own reservation (starts in 8 s; the app may close here):");
+              [NSThread sleepForTimeInterval:8.0];
+              void *res = mmap(NULL, 2 * ps, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+              if (res == MAP_FAILED) {
+                  LOG(@"  reservation failed errno=%d", errno);
+              } else {
+                  void *f = mmap(res, ps, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+                  LOG(@"  MAP_FIXED over reservation -> %p errno=%d", f, f == MAP_FAILED ? errno : 0);
+                  munmap(res, 2 * ps);
+              }
+              LOG(@"\nDONE");
+          }
+
+          @interface AppDelegate : UIResponder <UIApplicationDelegate>
+          @property (strong) UIWindow *window;
+          @end
+
+          @implementation AppDelegate
+          - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts
+          {
+              gOut = [NSMutableString string];
+              UIViewController *vc = [UIViewController new];
+              vc.view.backgroundColor = UIColor.blackColor;
+              gTV = [[UITextView alloc] initWithFrame:vc.view.bounds];
+              gTV.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+              gTV.editable = NO;
+              gTV.backgroundColor = UIColor.blackColor;
+              gTV.textColor = UIColor.whiteColor;
+              gTV.font = [UIFont fontWithName:@"Menlo" size:13];
+              gTV.textContainerInset = UIEdgeInsetsMake(50, 12, 12, 12);
+              gTV.text = @"AddrProbe2 running...";
+              [vc.view addSubview:gTV];
+
+              self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+              self.window.rootViewController = vc;
+              [self.window makeKeyAndVisible];
+
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                             dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ run_probe(); });
+              return YES;
+          }
+          @end
+
+          int main(int argc, char *argv[])
+          {
+              @autoreleasepool {
+                  return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
+              }
+          }
+          EOF_MAIN
+          cat > probe/Info.plist <<'EOF_INFO'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleDevelopmentRegion</key><string>en</string>
+              <key>CFBundleDisplayName</key><string>AddrProbe2</string>
+              <key>CFBundleExecutable</key><string>AddrProbe2</string>
+              <key>CFBundleIdentifier</key><string>com.local.addrprobe2</string>
+              <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+              <key>CFBundleName</key><string>AddrProbe2</string>
+              <key>CFBundlePackageType</key><string>APPL</string>
+              <key>CFBundleShortVersionString</key><string>1.0</string>
+              <key>CFBundleVersion</key><string>1</string>
+              <key>LSRequiresIPhoneOS</key><true/>
+              <key>MinimumOSVersion</key><string>14.0</string>
+              <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+              <key>UILaunchScreen</key><dict/>
+          </dict>
+          </plist>
+          EOF_INFO
+          cat > probe/ent.plist <<'EOF_ENT'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>platform-application</key><true/>
+              <key>com.apple.private.security.no-sandbox</key><true/>
+              <key>com.apple.private.security.storage.AppDataContainers</key><true/>
+              <key>get-task-allow</key><true/>
+          </dict>
+          </plist>
+          EOF_ENT
+
+      - name: Build va dong goi
+        run: |
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CC="$(xcrun --sdk iphoneos --find clang)"
+          "$CC" -target arm64-apple-ios14.0 -arch arm64 -isysroot "$SDK" \
+            -miphoneos-version-min=14.0 -fobjc-arc -O1 probe/main.m \
+            -framework UIKit -framework Foundation \
+            -o probe/AddrProbe2.app/AddrProbe2
+          cp probe/Info.plist probe/AddrProbe2.app/Info.plist
+          ldid -Sprobe/ent.plist probe/AddrProbe2.app/AddrProbe2
+          mkdir -p probe/pkg/Payload
+          cp -R probe/AddrProbe2.app probe/pkg/Payload/
+          (cd probe/pkg && zip -qry ../AddrProbe2.tipa Payload)
+          ls -l probe/AddrProbe2.tipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AddrProbe2
+          path: probe/AddrProbe2.tipa
+          if-no-files-found: error
