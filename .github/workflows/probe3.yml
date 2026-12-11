@@ -1,0 +1,256 @@
+name: build-probe3
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Cai ldid
+        run: brew install ldid
+
+      - name: Viet ma nguon
+        run: |
+          mkdir -p probe/AddrProbe3.app
+          cat > probe/main.m <<'EOF_MAIN'
+          #import <UIKit/UIKit.h>
+          #include <spawn.h>
+          #include <sys/wait.h>
+          #include <sys/utsname.h>
+          #include <unistd.h>
+          #include <crt_externs.h>
+
+          static UITextView *gTV;
+          static NSMutableString *gOut;
+
+          static void LOGS(NSString *s)
+          {
+              NSString *copy;
+              @synchronized (gOut) { [gOut appendString:s]; [gOut appendString:@"\n"]; copy = [gOut copy]; }
+              [copy writeToFile:@"/var/mobile/Documents/addrprobe3.txt" atomically:YES
+                       encoding:NSUTF8StringEncoding error:nil];
+              dispatch_async(dispatch_get_main_queue(), ^{ gTV.text = copy; });
+          }
+          #define LOG(...) LOGS([NSString stringWithFormat:__VA_ARGS__])
+
+          static void run_helper(NSString *name, NSString *title)
+          {
+              LOG(@"\n=== %@ ===", title);
+              NSString *path = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:name];
+              if (![NSFileManager.defaultManager fileExistsAtPath:path]) { LOG(@"missing helper %@", name); return; }
+
+              int fds[2];
+              if (pipe(fds) != 0) { LOG(@"pipe failed"); return; }
+              posix_spawn_file_actions_t fa;
+              posix_spawn_file_actions_init(&fa);
+              posix_spawn_file_actions_adddup2(&fa, fds[1], 1);
+              posix_spawn_file_actions_adddup2(&fa, fds[1], 2);
+              posix_spawn_file_actions_addclose(&fa, fds[0]);
+              posix_spawn_file_actions_addclose(&fa, fds[1]);
+
+              pid_t pid = 0;
+              char *argv[] = { (char *)path.fileSystemRepresentation, NULL };
+              int rc = posix_spawn(&pid, path.fileSystemRepresentation, &fa, NULL, argv, *_NSGetEnviron());
+              close(fds[1]);
+              posix_spawn_file_actions_destroy(&fa);
+              if (rc != 0) { LOG(@"posix_spawn failed rc=%d", rc); close(fds[0]); return; }
+
+              char buf[2048];
+              ssize_t n;
+              while ((n = read(fds[0], buf, sizeof(buf) - 1)) > 0)
+              {
+                  buf[n] = 0;
+                  LOGS([[NSString stringWithUTF8String:buf] stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet]);
+              }
+              close(fds[0]);
+              int st = 0;
+              waitpid(pid, &st, 0);
+              if (WIFEXITED(st)) LOG(@"[exit %d]", WEXITSTATUS(st));
+              else if (WIFSIGNALED(st)) LOG(@"[killed by signal %d]", WTERMSIG(st));
+              else LOG(@"[status 0x%x]", st);
+          }
+
+          static void run_probe(void)
+          {
+              struct utsname u; uname(&u);
+              LOG(@"machine=%s os=%@", u.machine, UIDevice.currentDevice.systemVersion);
+              run_helper(@"lowprobe_default", @"A) normal binary (4 GB __PAGEZERO)");
+              run_helper(@"lowprobe_small", @"B) like Juice's loader (__PAGEZERO 4 KB)");
+              LOG(@"\nFINISHED");
+          }
+
+          @interface AppDelegate : UIResponder <UIApplicationDelegate>
+          @property (strong) UIWindow *window;
+          @end
+
+          @implementation AppDelegate
+          - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts
+          {
+              gOut = [NSMutableString string];
+              UIViewController *vc = [UIViewController new];
+              vc.view.backgroundColor = UIColor.blackColor;
+              gTV = [[UITextView alloc] initWithFrame:vc.view.bounds];
+              gTV.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+              gTV.editable = NO;
+              gTV.backgroundColor = UIColor.blackColor;
+              gTV.textColor = UIColor.whiteColor;
+              gTV.font = [UIFont fontWithName:@"Menlo" size:12];
+              gTV.textContainerInset = UIEdgeInsetsMake(50, 12, 12, 12);
+              gTV.text = @"AddrProbe3 running...";
+              [vc.view addSubview:gTV];
+              self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+              self.window.rootViewController = vc;
+              [self.window makeKeyAndVisible];
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                             dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ run_probe(); });
+              return YES;
+          }
+          @end
+
+          int main(int argc, char *argv[])
+          {
+              @autoreleasepool {
+                  return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
+              }
+          }
+          EOF_MAIN
+          cat > probe/lowprobe.c <<'EOF_LOW'
+          #include <stdio.h>
+          #include <stdint.h>
+          #include <errno.h>
+          #include <unistd.h>
+          #include <sys/mman.h>
+          #include <mach/mach.h>
+          #include <mach/vm_map.h>
+          #include <mach/vm_region.h>
+
+          int main(void)
+          {
+              setvbuf(stdout, NULL, _IONBF, 0);
+              printf("pagesize=%d  main=%p\n", (int)getpagesize(), (void *)&main);
+
+              vm_address_t a = 0;
+              for (int i = 0; i < 4; i++)
+              {
+                  vm_size_t sz = 0;
+                  vm_region_basic_info_data_64_t info;
+                  mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+                  mach_port_t obj = MACH_PORT_NULL;
+                  kern_return_t kr = vm_region_64(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64,
+                                                  (vm_region_info_t)&info, &cnt, &obj);
+                  if (kr != KERN_SUCCESS) { printf("region[%d]: kr=%d\n", i, kr); break; }
+                  printf("region[%d]: start=0x%lx size=0x%lx prot=%d\n", i, (unsigned long)a,
+                         (unsigned long)sz, (int)info.protection);
+                  a += sz;
+              }
+
+              static const unsigned long tests[] = { 0x10000UL, 0x400000UL, 0x10000000UL, 0x7ffe0000UL,
+                                                     0x80000000UL, 0xfff00000UL, 0x100000000UL };
+              for (unsigned i = 0; i < sizeof(tests) / sizeof(tests[0]); i++)
+              {
+                  unsigned long t = tests[i];
+                  vm_address_t v = (vm_address_t)t;
+                  kern_return_t kr = vm_allocate(mach_task_self(), &v, 0x4000, VM_FLAGS_FIXED);
+                  printf("vm_allocate FIXED 0x%lx -> kr=%d (%s) got=0x%lx\n", t, kr,
+                         kr == KERN_SUCCESS ? "OK" : mach_error_string(kr), (unsigned long)v);
+                  if (kr == KERN_SUCCESS) vm_deallocate(mach_task_self(), v, 0x4000);
+
+                  void *r = mmap((void *)t, 0x4000, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
+                  printf("mmap hint        0x%lx -> %p errno=%d\n", t, r, r == MAP_FAILED ? errno : 0);
+                  if (r != MAP_FAILED) munmap(r, 0x4000);
+              }
+              printf("DONE\n");
+              return 0;
+          }
+          EOF_LOW
+          cat > probe/Info.plist <<'EOF_INFO'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleDevelopmentRegion</key><string>en</string>
+              <key>CFBundleDisplayName</key><string>AddrProbe3</string>
+              <key>CFBundleExecutable</key><string>AddrProbe3</string>
+              <key>CFBundleIdentifier</key><string>com.local.addrprobe3</string>
+              <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+              <key>CFBundleName</key><string>AddrProbe3</string>
+              <key>CFBundlePackageType</key><string>APPL</string>
+              <key>CFBundleShortVersionString</key><string>1.0</string>
+              <key>CFBundleVersion</key><string>1</string>
+              <key>LSRequiresIPhoneOS</key><true/>
+              <key>MinimumOSVersion</key><string>14.0</string>
+              <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+              <key>UILaunchScreen</key><dict/>
+          </dict>
+          </plist>
+          EOF_INFO
+          cat > probe/ent.plist <<'EOF_ENT'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>platform-application</key><true/>
+              <key>com.apple.private.security.no-sandbox</key><true/>
+              <key>com.apple.private.security.storage.AppDataContainers</key><true/>
+              <key>get-task-allow</key><true/>
+          </dict>
+          </plist>
+          EOF_ENT
+          cat > probe/child-ent.plist <<'EOF_CENT'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>platform-application</key>
+              <true/>
+              <key>com.apple.private.security.no-sandbox</key>
+              <true/>
+              <key>com.apple.private.security.storage.AppDataContainers</key>
+              <true/>
+              <key>get-task-allow</key>
+              <true/>
+              <key>task_for_pid-allow</key>
+              <true/>
+              <key>com.apple.system-task-ports</key>
+              <true/>
+              <key>com.apple.system-task-ports.control</key>
+              <true/>
+          </dict>
+          </plist>
+          EOF_CENT
+
+      - name: Build va dong goi
+        run: |
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CC="$(xcrun --sdk iphoneos --find clang)"
+          APP=probe/AddrProbe3.app
+          "$CC" -target arm64-apple-ios14.0 -arch arm64 -isysroot "$SDK" \
+            -miphoneos-version-min=14.0 -fobjc-arc -O1 probe/main.m \
+            -framework UIKit -framework Foundation -o "$APP/AddrProbe3"
+          "$CC" -target arm64-apple-ios14.0 -arch arm64 -isysroot "$SDK" -O1 \
+            probe/lowprobe.c -o "$APP/lowprobe_default"
+          if ! "$CC" -target arm64-apple-ios14.0 -arch arm64 -isysroot "$SDK" -O1 \
+            -Wl,-segalign,0x1000 -Wl,-pagezero_size,0x1000 \
+            probe/lowprobe.c -o "$APP/lowprobe_small"; then
+            echo "::warning::linker refused small pagezero; lowprobe_small is a copy of the default"
+            cp "$APP/lowprobe_default" "$APP/lowprobe_small"
+          fi
+          cp probe/Info.plist "$APP/Info.plist"
+          ldid -Sprobe/ent.plist "$APP/AddrProbe3"
+          ldid -Sprobe/child-ent.plist "$APP/lowprobe_default"
+          ldid -Sprobe/child-ent.plist "$APP/lowprobe_small"
+          mkdir -p probe/pkg/Payload
+          cp -R "$APP" probe/pkg/Payload/
+          (cd probe/pkg && zip -qry ../AddrProbe3.tipa Payload)
+          ls -l probe/AddrProbe3.tipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AddrProbe3
+          path: probe/AddrProbe3.tipa
+          if-no-files-found: error
